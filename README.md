@@ -57,6 +57,10 @@ services:
 
 ## Build
 
+Requires Zig 0.16.
+
 ```sh
-cargo build --release
+zig build -Doptimize=ReleaseSafe
 ```
+
+The binary lands in `zig-out/bin`. Run the tests with `zig build test`.

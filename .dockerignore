@@ -1,4 +1,4 @@
 *
-!Cargo.toml
-!Cargo.lock
+!build.zig
+!build.zig.zon
 !src

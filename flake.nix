@@ -1,5 +1,5 @@
 {
-  description = "roBrowserLegacy RemoteClient (Rust)";
+  description = "roBrowserLegacy RemoteClient (Zig)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -13,24 +13,20 @@
     {
       packages = forAllSystems (pkgs: rec {
         default = robrowser-remoteclient;
-        robrowser-remoteclient = pkgs.rustPlatform.buildRustPackage {
+        robrowser-remoteclient = pkgs.stdenv.mkDerivation {
           pname = "robrowser-remoteclient";
           version = "0.1.0";
           src = ./.;
-          cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = [ pkgs.zig_0_16 ];
         };
       });
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
-            cargo
-            rustc
-            rustfmt
-            clippy
-            rust-analyzer
+            zig_0_16
+            zls
           ];
-          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
         };
       });
 
