@@ -49,6 +49,9 @@ pub struct Entry<'a> {
     position: u64,
 }
 
+/// Stored as is, with no deflate: version 0x300 archives keep PNGs this way.
+const FLAG_STORED: u8 = 0;
+
 /// Stored compressed only, no DES.
 const FLAG_FILE: u8 = 1;
 
@@ -108,7 +111,7 @@ impl Archive {
             (
                 u64::from_le_bytes(header[30..38].try_into().unwrap()),
                 0,
-                u64::from_le_bytes(header[38..42].try_into().unwrap()),
+                u64::from(u32::from_le_bytes(header[38..42].try_into().unwrap())),
             )
         };
 
@@ -357,6 +360,13 @@ impl Archive {
     }
 
     pub fn inflate(&self, entry: &Entry) -> io::Result<Vec<u8>> {
+        if entry.flags == FLAG_STORED && entry.pack_size == entry.real_size {
+            return self
+                .raw(entry)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| self.out_of_bounds(entry, entry.pack_size));
+        }
+
         let decrypted;
 
         let slice = if entry.flags == FLAG_FILE {
