@@ -8,6 +8,9 @@ const MAX_BODY: u64 = 2 * 1024 * 1024
 /// How long a slow peer may take over one answer. BGM files run to several megabytes.
 const WRITE_MS: u64 = 600_000
 
+/// How long a search may hold up the other connections of its worker.
+const SEARCH_NS: u64 = 5_000_000_000
+
 const MAX_CONNECTIONS_PER_WORKER: u64 = 10_000
 
 /// How often an idle worker looks for a shutdown.
@@ -62,7 +65,7 @@ priv fn run_worker(
     defer reactor.close_sockets(sockets)
     let date = http.DateCache.new()
     let now = date.now()
-    provide { Assets(assets, options) } {
+    provide { Assets(assets, options, stop) } {
         while !reactor.is_drained() {
             reactor.wait_until(now.ms, .Some(STOP_POLL_MS))?
             now = date.now()
@@ -74,7 +77,7 @@ priv fn run_worker(
     }
 }
 
-pub layer Assets(assets: view client.Client, options: Options): http.ConnHandler
+pub layer Assets(assets: view client.Client, options: Options, stop: view std.sync.Atomic<bool>): http.ConnHandler
     needs { std.sys.Fs, std.sys.Stdio } {
     fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
 
@@ -86,7 +89,7 @@ pub layer Assets(assets: view client.Client, options: Options): http.ConnHandler
             reply.write(mut tx, 200, "Access-Control-Allow-Methods: $methods\r\nAccess-Control-Allow-Headers: x-application\r\n", b"")
         } else if options.search && req.head.method is .Post && path.eq(b"/") {
             let from = req.body.off.to_u64()
-            answer_search(assets, rx[from..from + req.body.len.to_u64()], reply, mut tx)
+            answer_search(assets, stop, rx[from..from + req.body.len.to_u64()], reply, mut tx)
         } else {
             let conditions = Conditions {
                 accept_deflate: accepts_deflate(http.request_header(req, rx, "Accept-Encoding") ?? ""),
@@ -157,13 +160,15 @@ priv fn answer_error(why: str, reply: Reply, mut tx: std.bytes.Bytes) needs { st
 }
 
 /// Answers a `filter=<regex>` body with the matches in every file name, one per line.
-priv fn answer_search(assets: client.Client, body: [u8], reply: Reply, mut tx: std.bytes.Bytes)
-    needs { std.sys.Stdio } {
+priv fn answer_search(
+    assets: client.Client, stop: std.sync.Atomic<bool>, body: [u8], reply: Reply, mut tx: std.bytes.Bytes,
+) needs { std.sys.Stdio } {
     let .Some(source) = form_value(body, b"filter") else { return reply.write(mut tx, 400, "", b"") }
     try {
         // The viewers spell the file table separator `\0`, which isn't a digit escape here.
         let pattern = std.text.from_utf8_lossy(source).replace("\\0", "\\x00")
-        let matches = assets.search(client.Filter.compile(pattern)?)?
+        let deadline = std.perf.now_ns() + SEARCH_NS
+        let matches = assets.search(client.Filter.compile(pattern)?, deadline, stop)?
         let out = std.bytes.Bytes.new()
         for i in 0..matches.len() {
             if i > 0 { out.push_byte('\n') }
@@ -175,10 +180,11 @@ priv fn answer_search(assets: client.Client, body: [u8], reply: Reply, mut tx: s
             std.sys.Stdio.eprintln("search refused: $why")
             reply.write(mut tx, 400, "", b"")
         },
-        regex.MatchLimitExceeded { .. } => {
-            std.sys.Stdio.eprintln("search refused: the pattern backtracks too much")
-            reply.write(mut tx, 400, "", b"")
+        client.Unanswered.TimedOut => {
+            std.sys.Stdio.eprintln("search stopped: it took over ${SEARCH_NS / 1_000_000_000}s")
+            reply.write(mut tx, 503, "", b"")
         },
+        client.Unanswered.Interrupted => reply.write(mut tx, 503, "", b""),
     }
 }
 

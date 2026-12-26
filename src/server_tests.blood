@@ -44,7 +44,7 @@ priv fn answer(head: str, body: str = "") -> str
         body: std.bytes.Span { off: head_end.to_u32(), len: body.len().to_u32() },
     }
     let tx = std.bytes.Bytes.new()
-    provide { Assets(assets, options) } { http.ConnHandler.handle(req, rx, b"", false, mut tx) }
+    provide { Assets(assets, options, std.sync.Atomic.new(false)) } { http.ConnHandler.handle(req, rx, b"", false, mut tx) }
     tx.to_str()?
 }
 

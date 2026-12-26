@@ -69,11 +69,10 @@ test "compression stops when interrupted" {
     }
 }
 
-priv fn matches(pattern: str, name: [u8]) -> Vec<Vec<u8>> fails { regex.Refused, regex.MatchLimitExceeded } {
+priv fn matches(pattern: str, name: [u8]) -> Vec<Vec<u8>> fails { regex.Refused } {
     let filter = Filter.compile(pattern)?
-    let scratch = filter.matcher.scratch()
     let found: Set<Vec<u8>> = Set.new()
-    collect_matches(filter, name, mut scratch, mut found)?
+    collect_matches(filter, name, mut found)
     found.items()
 }
 
@@ -87,4 +86,24 @@ test "filters keep the first alternative and skip adjacent empty matches" {
     assert matches("a|ab", b"ab")? == [b"a"]
     assert matches("a*", b"aa")? == [b"aa"]
     assert matches("a*", b"baa")? == [b"", b"aa"]
+}
+
+test "filters refuse lookahead" {
+    assert (try Filter.compile("a(?=b)")) is .Err(_)
+}
+
+test "a search stops at its deadline and at shutdown" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        write("data/foo.txt", "x")?
+        let archives = Archives.open(root())?
+        defer Archives.close(move archives)
+        let assets = Client.open(root(), archives)?
+        let filter = Filter.compile("foo")?
+        let running = std.sync.Atomic.new(false)
+        let stopping = std.sync.Atomic.new(true)
+        let found = assets.search(filter, std.u64.MAX, running)?
+        assert found == [b"foo"]
+        assert (try assets.search(filter, 0, running)) is .Err(.TimedOut)
+        assert (try assets.search(filter, std.u64.MAX, stopping)) is .Err(.Interrupted)
+    }
 }

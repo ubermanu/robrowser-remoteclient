@@ -242,28 +242,51 @@ pub fn Client.etag(client: Client, located: Located) -> Option<str> {
     }
 }
 
-/// A case-insensitive regex over raw file names.
+/// Why a search gave no answer.
+pub enum Unanswered {
+    /// It took longer than its time limit.
+    TimedOut
+    /// The server is stopping.
+    Interrupted
+}
+
+priv fn check_limits(deadline_ns: u64, stop: std.sync.Atomic<bool>) fails { Unanswered } {
+    if stop.load(.Acquire) { fail .Interrupted }
+    if std.perf.now_ns() > deadline_ns { fail .TimedOut }
+}
+
+/// A case-insensitive regex over raw file names, matched in linear time.
 pub struct Filter {
-    priv matcher: regex.PcreMatcher
+    priv matcher: regex.Matcher
 }
 
 pub fn Filter.compile(pattern: str) -> Filter fails { regex.Refused } {
-    // Names are CP949, so `(?-u)` makes a character one byte, not one UTF-8 sequence.
-    let options = regex.PcreOptions { case_insensitive: true, need_captures: false }
-    Filter { matcher: regex.compile_pcre_with("(?-u)$pattern", options)? }
+    // Names are CP949, so a character is one byte, not one UTF-8 sequence.
+    let options = regex.CompileOptions { unicode: false, budget: .Runtime }
+    Filter { matcher: regex.Matcher.compile("(?i)$pattern", options)? }
 }
 
+const NAMES_PER_CHECK: u64 = 64
+
 /// Every distinct match of `filter` in the file names, sorted. Names are spelled with backslashes,
-/// as the client does.
-pub fn Client.search(client: Client, filter: Filter) -> Vec<Vec<u8>> fails { regex.MatchLimitExceeded } {
+/// as the client does. Gives up once `std.perf.now_ns` passes `deadline_ns`, or `stop` is set.
+pub fn Client.search(
+    client: Client, filter: Filter, deadline_ns: u64, stop: std.sync.Atomic<bool>,
+) -> Vec<Vec<u8>> fails { Unanswered } {
     let found: Set<Vec<u8>> = Set.new()
-    let scratch = filter.matcher.scratch()
+    let seen: u64 = 0
     for i in 0..client.archives.len() {
-        client.archives[i].each_name({ name => collect_matches(filter, name, mut scratch, mut found)? })?
+        client.archives[i].each_name({ name =>
+            if seen % NAMES_PER_CHECK == 0 { check_limits(deadline_ns, stop)? }
+            seen += 1
+            collect_matches(filter, name, mut found)
+        })?
     }
     for file in client.loose {
+        if seen % NAMES_PER_CHECK == 0 { check_limits(deadline_ns, stop)? }
+        seen += 1
         let name = [if b == '/' { '\\' } else { b } for b in file.relative]
-        collect_matches(filter, name, mut scratch, mut found)?
+        collect_matches(filter, name, mut found)
     }
     let out = found.items()
     out.sort()
@@ -271,18 +294,11 @@ pub fn Client.search(client: Client, filter: Filter) -> Vec<Vec<u8>> fails { reg
 }
 
 /// Adds every match in `name` to `found`.
-priv fn collect_matches(filter: Filter, name: [u8], mut scratch: regex.PcreScratch, mut found: Set<Vec<u8>>)
-    fails { regex.MatchLimitExceeded } {
-    let at: u64 = 0
-    let last_end: Option<u64> = .None
-    while at <= name.len() {
-        let .Some(span) = filter.matcher.try_find_at_scratch(name, at, mut scratch)? else { return }
-        // An empty match right after another one isn't a match of its own.
-        if span.hi > span.lo || last_end != .Some(span.lo) {
-            let _ = found.insert(name[span.lo..span.hi].to_vec())
-        }
-        last_end = .Some(span.hi)
-        at = if span.hi > span.lo { span.hi } else { span.hi + 1 }
+priv fn collect_matches(filter: Filter, name: [u8], mut found: Set<Vec<u8>>) {
+    if !regex.is_match_bytes(filter.matcher, name) { return }
+    let spans = regex.pike_find_all_bytes_raw(filter.matcher, name)
+    for i in 0..spans.len() {
+        let _ = found.insert(name[spans[i].lo..spans[i].hi].to_vec())
     }
 }
 
