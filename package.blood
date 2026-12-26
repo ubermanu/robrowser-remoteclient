@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "remoteclient.main"
-    toolchain: "0.0.23"
+    toolchain: "0.0.24"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "regex", source: .Blood }
