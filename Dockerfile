@@ -1,6 +1,6 @@
 FROM debian:trixie-slim AS build
 
-ARG BLOOD_VERSION=0.0.23
+ARG BLOOD_VERSION=0.0.24
 
 RUN apt-get update && \
   apt-get install -y --no-install-recommends ca-certificates clang curl git && \

@@ -58,7 +58,7 @@ services:
 
 ## Build
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.23 and Clang 16 or later.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.24 and Clang 16 or later.
 
 ```sh
 blood build -o robrowser-remoteclient
