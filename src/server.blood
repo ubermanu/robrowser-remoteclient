@@ -1,0 +1,249 @@
+namespace server
+
+const CACHE_POLICY: str = "public, max-age=3600, stale-while-revalidate=86400"
+
+/// The largest search body accepted.
+const MAX_BODY: u64 = 2 * 1024 * 1024
+
+/// How long a slow peer may take over one answer. BGM files run to several megabytes.
+const WRITE_MS: u64 = 600_000
+
+const MAX_CONNECTIONS_PER_WORKER: u64 = 10_000
+
+/// How often an idle worker looks for a shutdown.
+const STOP_POLL_MS: u64 = 250
+
+/// How long answers in flight get to finish at shutdown.
+const DRAIN_MS: u64 = 10_000
+
+@derive(Copy)
+pub struct Options {
+    pub bind: std.sys.SocketAddr
+    pub cors: bool = false
+    pub search: bool = false
+}
+
+/// Serves `assets` until `signals` delivers one, with one event loop per CPU on a shared listener.
+pub fn serve(assets: client.Client, options: Options, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(options.bind, std.sys.ListenOptions { backlog: 1024 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    report.say("listening on ${options.bind.with_port(std.sys.Net.local_port(listener)?).text()}")
+
+    let sockets = http.SocketTransport { listener: listener.borrow().raw_fd() }
+    let stop = std.sync.Atomic.new(false)
+    let failure: Option<std.sys.IoError> = .None
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.sys.IoError>> = Vec.new_linear()
+        for _ in 0..std.tasks.Tasks.width() {
+            workers.push_linear(fork { run_worker(assets, options, sockets, stop)? })
+        }
+        while !stop.load(.Acquire) {
+            let signal = try std.sys.Signals.wait(signals, .Some(STOP_POLL_MS * 1_000_000))
+            if !(signal is .Ok(.None)) { stop.store(true, .Release) }
+        }
+        workers.drain_with { move worker =>
+            if std.tasks.Task.join(move worker) is .Err(e) { failure = .Some(e) }
+        }
+    }
+    if failure is .Some(e) { fail e }
+}
+
+/// One event loop: takes connections off the shared listener until `stop`, then drains. One that
+/// fails stops the others.
+priv fn run_worker(
+    assets: client.Client, options: Options, sockets: http.SocketTransport, stop: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    errdefer stop.store(true, .Release)
+    let config = http.Config { max_body: MAX_BODY, write_ms: WRITE_MS }
+    let reactor = http.Reactor.open(config, sockets.listener, MAX_CONNECTIONS_PER_WORKER)?
+    defer reactor.close_sockets(sockets)
+    let date = http.DateCache.new()
+    let now = date.now()
+    provide { Assets(assets, options) } {
+        while !reactor.is_drained() {
+            reactor.wait_until(now.ms, .Some(STOP_POLL_MS))?
+            now = date.now()
+            reactor.dispatch_handler_service_sockets(sockets, now)?
+            if stop.load(.Acquire) && !reactor.is_draining() {
+                reactor.begin_drain_sockets(sockets, now.ms, DRAIN_MS)
+            }
+        }
+    }
+}
+
+pub layer Assets(assets: view client.Client, options: Options): http.ConnHandler
+    needs { std.sys.Fs, std.sys.Stdio } {
+    fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+
+    fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let path = http.path_bytes(rx, req.head)
+        let reply = Reply { date, close, cors: options.cors, head_only: req.head.method is .Head }
+        if options.cors && req.head.method is .Options {
+            let methods = if options.search { "GET,HEAD,POST" } else { "GET,HEAD" }
+            reply.write(mut tx, 200, "Access-Control-Allow-Methods: $methods\r\nAccess-Control-Allow-Headers: x-application\r\n", b"")
+        } else if options.search && req.head.method is .Post && path.eq(b"/") {
+            let from = req.body.off.to_u64()
+            answer_search(assets, rx[from..from + req.body.len.to_u64()], reply, mut tx)
+        } else {
+            let conditions = Conditions {
+                accept_deflate: accepts_deflate(http.request_header(req, rx, "Accept-Encoding") ?? ""),
+                if_none_match: http.request_header(req, rx, "If-None-Match"),
+            }
+            answer_asset(assets, percent_decode(trim_slashes(path)), conditions, reply, mut tx)
+        }
+    }
+}
+
+/// The parts of an answer that come from its request and the server's options.
+@derive(Copy)
+priv struct Reply {
+    date: [u8]
+    close: bool
+    cors: bool
+    head_only: bool
+}
+
+/// Writes an answer. `headers` are whole lines, each ending in CRLF.
+priv fn Reply.write(reply: Reply, mut tx: std.bytes.Bytes, status: u16, headers: str, body: [u8]) {
+    tx.reserve(512 + (if reply.head_only { 0 } else { body.len() }))
+    let r = http.begin_response(mut tx, status, reply.date)
+    http.push_header_lines(mut tx, r, headers)
+    if reply.cors { tx.push_str("Access-Control-Allow-Origin: *\r\n") }
+    if reply.close { tx.push_str("Connection: close\r\n") }
+    if status != 304 { tx.push_str("Content-Length: ${body.len()}\r\n") }
+    http.finish_headers(mut tx, move r)
+    if !reply.head_only { tx.push_bytes(body) }
+}
+
+priv struct Conditions {
+    accept_deflate: bool
+    if_none_match: Option<str>
+}
+
+priv fn answer_asset(
+    assets: client.Client, path: Vec<u8>, conditions: Conditions, reply: Reply, mut tx: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(located) = assets.locate(path) else { return reply.write(mut tx, 404, "", b"") }
+    let deflated: Option<[u8]> = if conditions.accept_deflate { assets.deflated(located) } else { .None }
+
+    let headers = "Content-Type: ${content_type(path)}\r\nCache-Control: $CACHE_POLICY\r\nVary: Accept-Encoding\r\n"
+    if deflated is .Some(_) { headers.push("Content-Encoding: deflate\r\n") }
+    let etag: Option<str> = match assets.etag(located) {
+        .Some(core) if deflated is .Some(_) => .Some("\"$core-deflate\""),
+        .Some(core) => .Some("\"$core\""),
+        .None => .None,
+    }
+    if etag is .Some(tag) { headers.push("ETag: $tag\r\n") }
+
+    if conditions.if_none_match is .Some(candidate) && (candidate == "*" || (etag ?? "") == candidate) {
+        return reply.write(mut tx, 304, headers, b"")
+    }
+    if deflated is .Some(bytes) { return reply.write(mut tx, 200, headers, bytes) }
+    try {
+        let content = assets.read(located)?
+        reply.write(mut tx, 200, headers, content)
+    } catch {
+        grf.Invalid { message } => answer_error(message, reply, mut tx),
+        std.sys.IoError { path: file, kind } => answer_error("$file: $kind", reply, mut tx),
+    }
+}
+
+priv fn answer_error(why: str, reply: Reply, mut tx: std.bytes.Bytes) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    reply.write(mut tx, 500, "", b"")
+}
+
+/// Answers a `filter=<regex>` body with the matches in every file name, one per line.
+priv fn answer_search(assets: client.Client, body: [u8], reply: Reply, mut tx: std.bytes.Bytes)
+    needs { std.sys.Stdio } {
+    let .Some(source) = form_value(body, b"filter") else { return reply.write(mut tx, 400, "", b"") }
+    try {
+        // The viewers spell the file table separator `\0`, which isn't a digit escape here.
+        let pattern = std.text.from_utf8_lossy(source).replace("\\0", "\\x00")
+        let matches = assets.search(client.Filter.compile(pattern)?)?
+        let out = std.bytes.Bytes.new()
+        for i in 0..matches.len() {
+            if i > 0 { out.push_byte('\n') }
+            out.push_bytes(matches[i])
+        }
+        reply.write(mut tx, 200, "Content-Type: text/plain\r\nCache-Control: no-store\r\n", out)
+    } catch {
+        regex.Refused { why, .. } => {
+            std.sys.Stdio.eprintln("search refused: $why")
+            reply.write(mut tx, 400, "", b"")
+        },
+        regex.MatchLimitExceeded { .. } => {
+            std.sys.Stdio.eprintln("search refused: the pattern backtracks too much")
+            reply.write(mut tx, 400, "", b"")
+        },
+    }
+}
+
+/// The first value of `field` in a form-encoded `body`. A `+` stays a `+`: the client encodes with
+/// `encodeURIComponent`, which spares it, and in a regex it's far likelier a quantifier than a space.
+priv fn form_value(body: [u8], field: [u8]) -> Option<Vec<u8>> {
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.bytes.find_byte(body, at, body.len(), '&')
+        let eq = std.bytes.find_byte(body, at, end, '=')
+        if eq < end && body[at..eq].eq(field) { return .Some(percent_decode(body[eq + 1..end])) }
+        at = end + 1
+    }
+    .None
+}
+
+/// Decodes `%XX`, and leaves a `%` that starts no escape as it is.
+priv fn percent_decode(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] == '%' && at + 2 < text.len() {
+            if std.enc.hex_nibble(text[at + 1]) is .Some(high) && std.enc.hex_nibble(text[at + 2]) is .Some(low) {
+                out.push((high << 4) | low)
+                at += 3
+                continue
+            }
+        }
+        out.push(text[at])
+        at += 1
+    }
+    out
+}
+
+priv fn trim_slashes(path: [u8]) -> [u8] from { path } {
+    let at: u64 = 0
+    while at < path.len() && path[at] == '/' {
+        at += 1
+    }
+    path[at..]
+}
+
+priv fn accepts_deflate(header: str) -> bool {
+    for item in header.split(",") {
+        let coding = item.trim()
+        if coding == "deflate" || coding.starts_with("deflate;") { return true }
+    }
+    false
+}
+
+priv fn content_type(path: [u8]) -> str {
+    let file = std.path.OsPath.from_bytes(path)
+    let .Some(extension) = file.extension() else { return "application/octet-stream" }
+    match std.text.ascii_lower_str(std.text.from_utf8_lossy(extension)) {
+        "bmp" => "image/bmp",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "otf" => "font/otf",
+        "ttf" => "font/ttf",
+        "xml" => "text/xml",
+        "txt" | "lua" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}

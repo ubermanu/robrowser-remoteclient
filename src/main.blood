@@ -1,0 +1,57 @@
+namespace remoteclient
+
+/// Serve assets over HTTP for a roBrowser client
+@derive(cli.Command)
+@cli.Command(name: "robrowser-remoteclient", version: "0.1.0")
+priv struct Args {
+    /// Path to the Ragnarok client directory
+    @cli.Command(positional: true)
+    client: std.path.OsPath
+
+    /// Address to listen on
+    @cli.Command(env: "ROBROWSER_REMOTECLIENT_BIND", value_name: "ADDR")
+    bind: str = "0.0.0.0:8080"
+
+    /// Send permissive CORS headers
+    @cli.Command(env: "ROBROWSER_REMOTECLIENT_CORS")
+    cors: bool = false
+
+    /// Answer file name searches, used by the GRF and map viewers
+    @cli.Command(env: "ROBROWSER_REMOTECLIENT_SEARCH")
+    search: bool = false
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Args = try { cli.parse_self()? } catch { usage => return cli.report(usage) }
+        try {
+            run(args)?
+            0
+        } catch {
+            grf.Invalid { message } => fail_with(message),
+            std.sys.IoError { path, kind } => fail_with("$path: $kind"),
+            std.Malformed { .. } => fail_with("DATA.INI is not valid UTF-8"),
+        }
+    }
+}
+
+priv fn fail_with(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $why")
+    1
+}
+
+priv fn run(args: Args)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, grf.Invalid } {
+    let bind = try { std.sys.SocketAddr.parse(args.bind)? } catch { _ => {
+        fail grf.Invalid { message: "invalid address '${args.bind}'" }
+    } }
+    let archives = client.Archives.open(args.client)?
+    defer client.Archives.close(move archives)
+    let assets = client.Client.open(args.client, archives)?
+    // Workers inherit the signal mask, so the watcher opens before the first one starts.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let is_ready = assets.compress_files({ => (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) })
+    if is_ready { server.serve(assets, server.Options { bind, cors: args.cors, search: args.search }, signals)? }
+}

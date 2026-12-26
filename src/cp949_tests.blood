@@ -1,0 +1,30 @@
+namespace cp949
+
+const PRONTERA: [u8; 18] = b"\xc7\xc1\xb7\xd0\xc5\xd7\xb6\xf3\xc0\xfc\xc1\xfd01.txt"
+
+test "decodes cp949 names" {
+    let .Some(name) = decode(PRONTERA) else { assert false }
+    assert std.text.from_utf8(name)? == "프론테라전집01.txt"
+}
+
+test "passes ascii through" {
+    let .Some(name) = decode(b"data/foo.txt") else { assert false }
+    assert std.text.from_utf8(name)? == "data/foo.txt"
+}
+
+test "rejects invalid cp949" {
+    assert decode([0x80]) is .None
+    assert decode([0xff, 0x41]) is .None
+    assert decode([0xc7]) is .None
+    assert decode([0xc7, 0x20]) is .None
+}
+
+test "reads bytes as latin1" {
+    assert std.text.from_utf8(mojibake(PRONTERA))? == "ÇÁ·ÐÅ×¶óÀüÁý01.txt"
+}
+
+test "mojibake keeps every byte" {
+    let raw = [b.to_u8() for b in 0..256]
+    let text = std.text.from_utf8(mojibake(raw))?
+    assert [c.to_u8() for c in text.chars()] == raw
+}

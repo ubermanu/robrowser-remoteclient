@@ -1,0 +1,333 @@
+namespace grf
+
+const HEADER_SIZE: u64 = 46
+const V2: u32 = 0x200
+const V3: u32 = 0x300
+
+/// Stored as is, with no deflate: version 0x300 archives keep PNGs this way.
+const FLAG_STORED: u8 = 0
+/// Deflated, with no DES.
+const FLAG_FILE: u8 = 1
+/// Deflated, then DES over the header blocks.
+const FLAG_ENCRYPT_HEADER: u8 = 2
+/// Deflated, then DES over the header blocks and part of the body.
+const FLAG_ENCRYPT_MIXED: u8 = 3
+/// Same as [[FLAG_ENCRYPT_MIXED]], seen on older archives.
+const FLAG_ENCRYPT_MIXED_ALT: u8 = 5
+
+/// An archive or an entry that can't be read, and why.
+@derive(Eq, Show)
+pub struct Invalid {
+    pub message: str
+}
+
+/// An archive file, mapped for as long as it's open.
+pub linear struct File {
+    priv path: str
+    priv mtime: u64
+    priv map: std.ReadMap
+}
+
+/// The index of an archive, borrowing its content from a [[File]].
+pub struct Archive {
+    /// Names this archive in etags. It covers the header, the packed file table and the file's
+    /// mtime and length, so it survives `DATA.INI` reordering but changes on any repack.
+    pub id: str
+    priv version: u32
+    priv table: Vec<u8>
+    /// Every spelling of every name, normalized, to its entry's offset in `table`.
+    priv index: Map<Vec<u8>, u32>
+    priv data: [u8]
+}
+
+@derive(Copy)
+pub struct Entry {
+    priv name_at: u64
+    priv name_len: u64
+    priv pack_size: u32
+    priv aligned_size: u32
+    priv real_size: u32
+    priv flags: u8
+    priv position: u64
+}
+
+@derive(Copy)
+priv struct Header {
+    version: u32
+    table_offset: u64
+    file_count: u64
+}
+
+pub fn File.open(path: std.path.OsPath) -> File needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat_follow_os(path)?
+    File { path: path.display_safe(), mtime: mtime_secs(stat), map: std.sys.Fs.mmap_ro_os(path)? }
+}
+
+pub fn File.close(move file: File) {
+    let File { map, .. } = move file
+    let _ = try std.ReadMap.close(move map)
+}
+
+/// The whole seconds of a file's mtime, or 0 before 1970.
+pub fn mtime_secs(stat: std.sys.Stat) -> u64 {
+    if stat.modified.ns < 0 { 0 } else { stat.modified.ns.to_u64() / 1_000_000_000 }
+}
+
+/// Reads the file table of `file`.
+pub fn Archive.parse(file: File) -> Archive from { file }
+    needs { std.sys.Fs, std.sys.Stdio } fails { Invalid } {
+    let path = file.path.clone()
+    let data = file.map.view_of()
+    let header = read_header(path, data)?
+    report.say("version: 0x${hex(header.version.to_u64())}")
+    let sizes_at = HEADER_SIZE + header.table_offset + (if header.version == V3 { 4 } else { 0 })
+    if sizes_at + 8 > data.len() {
+        fail Invalid { message: "$path: truncated before its file table sizes" }
+    }
+    let pack_size = u32_at(data, sizes_at).to_u64()
+    let real_size = u32_at(data, sizes_at + 4).to_u64()
+    if pack_size == 0 || real_size == 0 {
+        fail Invalid { message: "$path: empty file table, packed $pack_size bytes and unpacked $real_size" }
+    }
+    let packed_at = sizes_at + 8
+    if pack_size > data.len() - packed_at {
+        fail Invalid { message: "$path: file table of $pack_size bytes runs past the end of the file" }
+    }
+    let packed = data[packed_at..packed_at + pack_size]
+
+    // The table alone can't tell an entry patched in place, at the same offset and packed length,
+    // so the mtime goes in too.
+    let start = std.perf.now_ns()
+    let hash = fnv1a64([data[..HEADER_SIZE], packed, le_bytes(file.mtime), le_bytes(data.len())])
+    let id = std.text.fmt_hex_u64(hash, 16)
+    report.say("id $id computed in ${report.millis_since(start)}ms")
+
+    start = std.perf.now_ns()
+    let table = try { inflate(packed, real_size)? } catch { e => {
+        fail Invalid { message: "$path: file table: ${e.message}" }
+    } }
+    report.say("inflated in ${report.millis_since(start)}ms")
+    report.say("vsize: ${report.status_mb("VmSize")} MB")
+
+    start = std.perf.now_ns()
+    let (index, walked) = build_index(table, header.version, header.file_count)
+    report.say("index built in ${report.millis_since(start)}ms")
+    report.say("index size: ${index.len()}")
+    report.say("rss: ${report.status_mb("VmRSS")} MB")
+    if walked != header.file_count {
+        fail Invalid { message: "$path: walked $walked entries, header claims ${header.file_count}" }
+    }
+    Archive { id, version: header.version, table, index, data }
+}
+
+priv fn read_header(path: str, data: [u8]) -> Header fails { Invalid } {
+    if data.len() < HEADER_SIZE {
+        fail Invalid { message: "$path: too short for a GRF archive" }
+    }
+    if !data[..15].eq(b"Master of Magic") && !data[..13].eq(b"Event Horizon") {
+        fail Invalid { message: "$path: not a GRF archive" }
+    }
+    let version = u32_at(data, 42)
+    let header = match version {
+        V2 => {
+            let seeds = u32_at(data, 34).to_u64() + 7
+            let raw_count = u32_at(data, 38).to_u64()
+            Header {
+                version,
+                table_offset: u32_at(data, 30).to_u64(),
+                file_count: if raw_count > seeds { raw_count - seeds } else { 0 },
+            }
+        },
+        V3 => Header { version, table_offset: u64_at(data, 30), file_count: u32_at(data, 38).to_u64() },
+        _ => fail Invalid {
+            message: "$path: unsupported GRF version 0x${hex(version.to_u64())}, expected 0x200 or 0x300",
+        },
+    }
+    if header.table_offset > data.len() - HEADER_SIZE {
+        fail Invalid {
+            message: "$path: file table offset ${header.table_offset} lies past the end of a ${data.len()}-byte file",
+        }
+    }
+    header
+}
+
+/// The name index of `table`, and how many entries it holds.
+priv fn build_index(table: [u8], version: u32, file_count: u64) -> (Map<Vec<u8>, u32>, u64) {
+    // A lying header must not reserve more than the table could name.
+    let index: Map<Vec<u8>, u32> = Map.with_capacity(std.num.min(file_count, table.len() / meta_size(version)))
+    let at: u64 = 0
+    let count: u64 = 0
+    while entry_at(table, version, at) is .Some(entry) {
+        let name = table[entry.name_at..entry.name_at + entry.name_len]
+        if !std.bytes.is_ascii(name) {
+            index.insert(normalize(cp949.mojibake(name)), at.to_u32())
+            if cp949.decode(name) is .Some(korean) {
+                index.insert(normalize(korean), at.to_u32())
+            }
+        }
+        index.insert(normalize(name), at.to_u32())
+        at = entry.end(version)
+        count += 1
+    }
+    (index, count)
+}
+
+priv fn meta_size(version: u32) -> u64 {
+    if version == V3 { 21 } else { 17 }
+}
+
+priv fn Entry.end(entry: Entry, version: u32) -> u64 {
+    entry.name_at + entry.name_len + 1 + meta_size(version)
+}
+
+/// The entry at offset `at` of a file table, or `None` once fewer bytes are left than one takes.
+priv fn entry_at(table: [u8], version: u32, at: u64) -> Option<Entry> {
+    if at >= table.len() { return .None }
+    let name_end = std.bytes.find_byte(table, at, table.len(), 0)
+    let meta = name_end + 1
+    if meta + meta_size(version) > table.len() { return .None }
+    .Some(Entry {
+        name_at: at,
+        name_len: name_end - at,
+        pack_size: u32_at(table, meta),
+        aligned_size: u32_at(table, meta + 4),
+        real_size: u32_at(table, meta + 8),
+        flags: table[meta + 12],
+        position: if version == V3 { u64_at(table, meta + 13) } else { u32_at(table, meta + 13).to_u64() },
+    })
+}
+
+/// The entry whose name is `path` once both are normalized, in any of its spellings.
+pub fn Archive.lookup(archive: Archive, normalized: [u8]) -> Option<Entry> {
+    let .Some(slot) = archive.index.index_of_slice_opt(normalized) else { return .None }
+    entry_at(archive.table, archive.version, archive.index.values_view()[slot].to_u64())
+}
+
+/// Calls `visit` with every entry name, as stored.
+pub fn Archive.each_name(archive: Archive, visit: [u8] -> () fails E) fails E {
+    let at: u64 = 0
+    while entry_at(archive.table, archive.version, at) is .Some(entry) {
+        visit(archive.table.view_of()[entry.name_at..entry.name_at + entry.name_len])?
+        at = entry.end(archive.version)
+    }
+}
+
+/// A name for `entry`'s content within its archive.
+pub fn Entry.identity(entry: Entry) -> str {
+    "${hex(entry.position)}-${hex(entry.real_size.to_u64())}"
+}
+
+/// The deflate stream the archive stores for `entry`, or `None` when it's encrypted or not deflated.
+pub fn Archive.deflated(archive: Archive, entry: Entry) -> Option<[u8]> from { archive } {
+    if entry.flags != FLAG_FILE { return .None }
+    archive.stored(entry, entry.pack_size)
+}
+
+/// The content of `entry`.
+pub fn Archive.read(archive: Archive, entry: Entry) -> Vec<u8> fails { Invalid } {
+    let is_stored = entry.flags == FLAG_STORED && entry.pack_size == entry.real_size
+    let is_plain = is_stored || entry.flags == FLAG_FILE
+    // Encrypted entries are padded to a whole number of blocks.
+    let size = if is_plain { entry.pack_size } else { entry.aligned_size }
+    let .Some(stored) = archive.stored(entry, size) else {
+        fail archive.invalid(entry, "data at ${entry.position} (+$size bytes) lies outside the archive")
+    }
+    if is_stored { return stored.to_vec() }
+    try {
+        if is_plain { return inflate(stored, entry.real_size.to_u64())? }
+        let data: Vec<u8> = stored.to_vec()
+        archive.decrypt(entry, mut data)?
+        inflate(data, entry.real_size.to_u64())?
+    } catch { e => {
+        fail archive.invalid(entry, e.message)
+    } }
+}
+
+priv fn Archive.invalid(archive: Archive, entry: Entry, why: str) -> Invalid {
+    let name = archive.table.view_of()[entry.name_at..entry.name_at + entry.name_len]
+    Invalid { message: "${std.text.from_utf8_lossy(name)}: $why" }
+}
+
+priv fn Archive.stored(archive: Archive, entry: Entry, size: u32) -> Option<[u8]> from { archive } {
+    let data = archive.data
+    let room = data.len() - HEADER_SIZE
+    if entry.position > room || size > room - entry.position { return .None }
+    let start = HEADER_SIZE + entry.position
+    .Some(data[start..start + size.to_u64()])
+}
+
+/// Undoes the DES pass over `data`, leaving the deflate stream at its packed length.
+priv fn Archive.decrypt(archive: Archive, entry: Entry, mut data: Vec<u8>) fails { Invalid } {
+    match entry.flags {
+        FLAG_ENCRYPT_HEADER => des.decrypt_header(mut data),
+        FLAG_ENCRYPT_MIXED | FLAG_ENCRYPT_MIXED_ALT => {
+            let name = archive.table.view_of()[entry.name_at..entry.name_at + entry.name_len]
+            des.decrypt_mixed(mut data, des.body_of(name, entry.pack_size))
+        },
+        _ => fail Invalid { message: "flags ${entry.flags} need a custom decryption key" },
+    }
+    data.truncate(entry.pack_size.to_u64())
+}
+
+/// Inflates a zlib stream that must hold exactly `real_size` bytes.
+priv fn inflate(packed: [u8], real_size: u64) -> Vec<u8> fails { Invalid } {
+    let out: Vec<u8> = []
+    // Some packers store an empty file as no stream at all.
+    if packed.is_empty() && real_size == 0 { return out }
+    let options = std.compress.deflate.Options { max_out: real_size, size_hint: real_size }
+    try {
+        let _ = std.compress.deflate.inflate_zlib_consumed_into(packed, options, mut out)?
+    } catch { e => {
+        fail Invalid { message: "can't inflate to $real_size bytes: $e" }
+    } }
+    if out.len() != real_size {
+        fail Invalid { message: "inflated to ${out.len()} bytes, expected $real_size" }
+    }
+    out
+}
+
+/// `name` in lowercase, with `/` separators.
+pub fn normalize(name: [u8]) -> Vec<u8> {
+    [normalize_byte(b) for b in name]
+}
+
+priv fn normalize_byte(b: u8) -> u8 {
+    if b == '\\' {
+        '/'
+    } else if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+/// FNV-1a over `chunks`: cheap, and the same on every run.
+@overflow(wrap)
+priv fn fnv1a64(chunks: [[u8]]) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for chunk in chunks {
+        for b in chunk {
+            hash = (hash ^ b.to_u64()) * 0x0000_0100_0000_01b3
+        }
+    }
+    hash
+}
+
+/// `x` in lowercase hexadecimal, with no padding.
+pub fn hex(x: u64) -> str {
+    std.text.fmt_hex_u64(x, 1)
+}
+
+priv fn le_bytes(x: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(x)
+    out
+}
+
+priv fn u32_at(data: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(data, at)
+}
+
+priv fn u64_at(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(data, at)
+}

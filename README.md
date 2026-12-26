@@ -57,6 +57,13 @@ services:
 
 ## Build
 
+You need [Blood](https://github.com/anomalyco/blood) 0.0.23 and Clang 16 or later.
+
 ```sh
-cargo build --release
+blood build -o robrowser-remoteclient
 ```
+
+The binary targets recent CPUs (AVX2, or Armv8.2 on arm64). Set
+`BLOOD_CPU=generic` to run it on older ones.
+
+Run the tests with `blood test`.

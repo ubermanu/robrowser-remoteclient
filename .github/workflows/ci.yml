@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 env:
-  CARGO_TERM_COLOR: always
+  BLOOD_VERSION: 0.0.23
 
 jobs:
   check:
@@ -16,14 +16,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - uses: Swatinem/rust-cache@v2
+      - run: blood pkg fetch
 
-      - run: cargo fmt --all --check
+      - run: blood check
 
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: blood lint
 
-      - run: cargo test --all-targets
+      - run: blood test
+
+      - run: blood build

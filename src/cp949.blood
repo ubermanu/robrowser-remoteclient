@@ -1,0 +1,55 @@
+namespace cp949
+
+const LEAD_MIN: u8 = 0x81
+const LEAD_MAX: u8 = 0xfe
+const TRAIL_MIN: u8 = 0x41
+const TRAILS_PER_LEAD: u64 = 190
+
+/// The UTF-8 spelling of a CP949 `name`, or `None` when it isn't valid CP949.
+pub fn decode(name: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.with_capacity(name.len() * 3 / 2)
+    let at: u64 = 0
+    while at < name.len() {
+        let lead = name[at]
+        if lead < 0x80 {
+            out.push_byte(lead)
+            at += 1
+            continue
+        }
+        if at + 1 >= name.len() { return .None }
+        let .Some(code) = code_point(lead, name[at + 1]) else { return .None }
+        push_utf8(mut out, code)
+        at += 2
+    }
+    .Some(out.into_vec())
+}
+
+/// Each byte of `name` read as Latin-1, in UTF-8: how browsers spell undecoded Korean names.
+pub fn mojibake(name: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(name.len() * 2)
+    for b in name {
+        push_utf8(mut out, b.to_u32())
+    }
+    out.into_vec()
+}
+
+priv fn code_point(lead: u8, trail: u8) -> Option<u32> {
+    if lead < LEAD_MIN || lead > LEAD_MAX || trail < TRAIL_MIN || trail > LEAD_MAX { return .None }
+    let pointer = (lead - LEAD_MIN).to_u64() * TRAILS_PER_LEAD + (trail - TRAIL_MIN).to_u64()
+    let code = CODE_POINTS[pointer]
+    if code == 0 { .None } else { .Some(code.to_u32()) }
+}
+
+/// Appends `code`, which both callers keep within the Basic Multilingual Plane.
+priv fn push_utf8(mut out: std.bytes.Bytes, code: u32) {
+    if code < 0x80 {
+        out.push_byte(code.to_u8())
+    } else if code < 0x800 {
+        out.push_byte((0xc0 | (code >> 6)).to_u8())
+        out.push_byte((0x80 | (code & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xe0 | (code >> 12)).to_u8())
+        out.push_byte((0x80 | ((code >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (code & 0x3f)).to_u8())
+    }
+}
