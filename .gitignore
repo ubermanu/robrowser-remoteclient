@@ -1,2 +1,5 @@
+.blood
 .direnv
-target
+result
+/remoteclient
+/robrowser-remoteclient

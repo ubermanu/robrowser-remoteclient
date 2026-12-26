@@ -1,0 +1,28 @@
+namespace report
+
+/// Writes `line` to standard output. A closed pipe must not stop the server, so a failure is dropped.
+pub fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+/// The time since `start`, a `std.perf.now_ns` reading, with one decimal: `"12.3"`.
+pub fn millis_since(start: u64) -> str {
+    one_decimal(std.perf.now_ns() - start, 1_000_000)
+}
+
+/// `amount / unit`, rounded down to one decimal.
+pub fn one_decimal(amount: u64, unit: u64) -> str {
+    "${amount / unit}.${amount % unit * 10 / unit}"
+}
+
+/// A kB figure of this process's `/proc/self/status`, in MB, or 0 where there is none.
+pub fn status_mb(field: str) -> u64 needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for line in status.lines() {
+        if !line.starts_with("$field:") { continue }
+        let digits = [b for b in std.bytes.of_str(line) if b >= '0' && b <= '9']
+        let text = std.text.from_utf8(digits) ?? ""
+        return (std.num.parse_u64(text) ?? 0) / 1024
+    }
+    0
+}

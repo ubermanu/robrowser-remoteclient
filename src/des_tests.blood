@@ -1,0 +1,80 @@
+namespace des
+
+/// The sequence the reference PHP client was fed to produce the expected blocks below.
+priv fn sample(blocks: u64) -> Vec<u8> {
+    let x: u64 = 1
+    let out: Vec<u8> = []
+    for _ in 0..blocks * BLOCK_SIZE {
+        x = (x * 1103515245 + 12345) & 0x7fffffff
+        out.push((x >> 16).to_u8())
+    }
+    out
+}
+
+priv fn block_at(data: [u8], i: u64) -> [u8] from { data } {
+    data[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]
+}
+
+priv fn header_decrypted(input: Vec<u8>) -> Vec<u8> {
+    let out = input.clone()
+    decrypt_header(mut out)
+    out
+}
+
+test "decrypts a single block" {
+    let block: [u8; 8] = [0xc6, 0x7e, 0x81, 0x6b, 0x4b, 0xfb, 0xe2, 0xfb]
+    decrypt_block(mut block, 0)
+    assert block == [0x86, 0x7f, 0x84, 0x6b, 0x5b, 0xff, 0xb2, 0xfe]
+}
+
+test "header decryption stops after twenty blocks" {
+    let input = sample(30)
+    let data = header_decrypted(input)
+    assert block_at(data, 19).eq([0x37, 0x2d, 0xd1, 0xd1, 0x48, 0xf1, 0x0d, 0x5c])
+    assert data.view_of()[160..].eq(input.view_of()[160..])
+}
+
+test "mixed decryption hits every cycle-th block past the header" {
+    let input = sample(30)
+    let data = input.clone()
+    decrypt_mixed(mut data, .Mixed(3))
+    assert data.view_of()[..160].eq(header_decrypted(input).view_of()[..160])
+    assert block_at(data, 21).eq([0x39, 0x74, 0xe3, 0x2f, 0xf5, 0x86, 0xd3, 0x00])
+    assert block_at(data, 22).eq(block_at(input, 22))
+    assert block_at(data, 24).eq([0xe1, 0x60, 0x24, 0xc6, 0x94, 0x23, 0x95, 0xed])
+}
+
+test "mixed decryption unshuffles every eighth untouched block" {
+    let input = sample(40)
+    let data = input.clone()
+    decrypt_mixed(mut data, .Mixed(23))
+    assert block_at(data, 28).eq([0xeb, 0xb7, 0x24, 0xac, 0xfb, 0xa0, 0x79, 0x72])
+    assert block_at(data, 35).eq([0x67, 0x64, 0x69, 0xa1, 0x7b, 0x75, 0x9a, 0xef])
+    assert block_at(data, 29).eq(block_at(input, 29))
+}
+
+test "plain bodies only get their header decrypted" {
+    let input = sample(30)
+    let data = input.clone()
+    decrypt_mixed(mut data, .Plain)
+    assert data == header_decrypted(input)
+}
+
+test "data shorter than the header is decrypted whole" {
+    let input = sample(3)
+    let data = input.clone()
+    decrypt_mixed(mut data, .Mixed(3))
+    assert data == header_decrypted(input)
+}
+
+test "cycle grows with the packed size" {
+    assert body_of(b"data\\foo.gr2", 9) == .Mixed(3)
+    assert body_of(b"data\\foo.gr2", 100) == .Mixed(4)
+    assert body_of(b"data\\foo.gr2", 12_345) == .Mixed(14)
+    assert body_of(b"data\\foo.gr2", 12_345_678) == .Mixed(23)
+}
+
+test "header-only extensions skip the body" {
+    assert body_of(b"data\\prontera.GND", 12_345) == .Plain
+    assert body_of(b"data\\prontera.gat", 12_345) == .Plain
+}

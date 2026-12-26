@@ -1,0 +1,77 @@
+namespace server
+
+test "decodes percent escapes and leaves stray ones" {
+    assert percent_decode(b"a%20b%5C%c7%C1") == b"a b\\\xc7\xc1"
+    assert percent_decode(b"100%") == b"100%"
+    assert percent_decode(b"%zz%4") == b"%zz%4"
+}
+
+test "reads a form field and keeps plus signs" {
+    assert form_value(b"a=1&filter=x%2B+y&filter=no", b"filter") == .Some(b"x++y")
+    assert form_value(b"filter", b"filter") is .None
+    assert form_value(b"", b"filter") is .None
+}
+
+test "accepts deflate only as its own coding" {
+    assert accepts_deflate("gzip, deflate, br")
+    assert accepts_deflate("deflate;q=0.5")
+    assert !accepts_deflate("gzip")
+    assert !accepts_deflate("x-deflate")
+}
+
+test "types files by extension" {
+    assert content_type(b"data\\Foo.BMP") == "image/bmp"
+    assert content_type(b"data/a.jpeg") == "image/jpeg"
+    assert content_type(b"data/a.gat") == "application/octet-stream"
+    assert content_type(b"data/a") == "application/octet-stream"
+}
+
+/// The raw answer to `head`, over a client holding one text file.
+priv fn answer(head: str, body: str = "") -> str
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, grf.Invalid, http.Rejected } {
+    std.sys.Fs.make_dir_all("client/data")?
+    std.sys.Fs.write("client/data/foo.txt", b"hello")?
+    let root = std.path.OsPath.from_str("client")
+    let archives = client.Archives.open(root)?
+    defer client.Archives.close(move archives)
+    let assets = client.Client.open(root, archives)?
+    let options = Options { bind: std.sys.SocketAddr.localhost(0), cors: true, search: true }
+
+    let rx = std.bytes.of_str("$head\r\nHost: x\r\n\r\n$body")
+    let head_end = rx.len() - body.len()
+    let req = http.WireRequest {
+        head: http.parse_head(rx, head_end)?,
+        body: std.bytes.Span { off: head_end.to_u32(), len: body.len().to_u32() },
+    }
+    let tx = std.bytes.Bytes.new()
+    provide { Assets(assets, options) } { http.ConnHandler.handle(req, rx, b"", false, mut tx) }
+    tx.to_str()?
+}
+
+test "answers files, conditions and missing paths" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let found = answer("GET /DATA%5Cfoo.txt HTTP/1.1")?
+        assert found.starts_with("HTTP/1.1 200 ")
+        assert found.contains("Content-Type: text/plain\r\n")
+        assert found.contains("Access-Control-Allow-Origin: *\r\n")
+        assert found.ends_with("Content-Length: 5\r\n\r\nhello")
+
+        let head = answer("HEAD /data/foo.txt HTTP/1.1")?
+        assert head.ends_with("Content-Length: 5\r\n\r\n")
+
+        let cached = answer("GET /data/foo.txt HTTP/1.1\r\nIf-None-Match: *")?
+        assert cached.starts_with("HTTP/1.1 304 ")
+        assert cached.ends_with("\r\n\r\n")
+
+        assert answer("GET /nope HTTP/1.1")?.starts_with("HTTP/1.1 404 ")
+    }
+}
+
+test "answers preflights and searches" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert answer("OPTIONS /data/foo.txt HTTP/1.1")?.contains("Access-Control-Allow-Methods: GET,HEAD,POST\r\n")
+        assert answer("POST / HTTP/1.1", "filter=data%5C%5C%5B%5E%5C0%5D%2B")?.ends_with("\r\n\r\ndata\\foo.txt")
+        assert answer("POST / HTTP/1.1", "filter=(")?.starts_with("HTTP/1.1 400 ")
+        assert answer("POST / HTTP/1.1", "x=1")?.starts_with("HTTP/1.1 400 ")
+    }
+}
