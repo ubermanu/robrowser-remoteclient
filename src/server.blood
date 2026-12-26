@@ -2,22 +2,11 @@ namespace server
 
 const CACHE_POLICY: str = "public, max-age=3600, stale-while-revalidate=86400"
 
-/// The largest search body accepted.
-const MAX_BODY: u64 = 2 * 1024 * 1024
-
-/// How long a slow peer may take over one answer. BGM files run to several megabytes.
-const WRITE_MS: u64 = 600_000
-
 /// How long a search may hold up the other connections of its worker.
 const SEARCH_NS: u64 = 5_000_000_000
 
-const MAX_CONNECTIONS_PER_WORKER: u64 = 10_000
-
-/// How often an idle worker looks for a shutdown.
+/// How often a worker's failure is looked for.
 const STOP_POLL_MS: u64 = 250
-
-/// How long answers in flight get to finish at shutdown.
-const DRAIN_MS: u64 = 10_000
 
 @derive(Copy)
 pub struct Options {
@@ -35,13 +24,13 @@ pub fn serve(assets: client.Client, options: Options, signals: std.sys.SignalWat
     std.sys.Net.set_nonblocking(listener, true)?
     report.say("listening on ${options.bind.with_port(std.sys.Net.local_port(listener)?).text()}")
 
-    let sockets = http.SocketTransport { listener: listener.borrow().raw_fd() }
+    let listening = listener.borrow().raw_fd()
     let stop = std.sync.Atomic.new(false)
     let failure: Option<std.sys.IoError> = .None
     scope {
         let workers: Vec<std.tasks.Task<(), std.sys.IoError>> = Vec.new_linear()
         for _ in 0..std.tasks.Tasks.width() {
-            workers.push_linear(fork { run_worker(assets, options, sockets, stop)? })
+            workers.push_linear(fork { run_worker(assets, options, listening, stop)? })
         }
         while !stop.load(.Acquire) {
             let signal = try std.sys.Signals.wait(signals, .Some(STOP_POLL_MS * 1_000_000))
@@ -54,50 +43,49 @@ pub fn serve(assets: client.Client, options: Options, signals: std.sys.SignalWat
     if failure is .Some(e) { fail e }
 }
 
-/// One event loop: takes connections off the shared listener until `stop`, then drains. One that
-/// fails stops the others.
-priv fn run_worker(
-    assets: client.Client, options: Options, sockets: http.SocketTransport, stop: std.sync.Atomic<bool>,
-) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+/// One event loop. One that fails stops the others.
+priv fn run_worker(assets: client.Client, options: Options, listener: i32, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     errdefer stop.store(true, .Release)
-    let config = http.Config { max_body: MAX_BODY, write_ms: WRITE_MS }
-    let reactor = http.Reactor.open(config, sockets.listener, MAX_CONNECTIONS_PER_WORKER)?
-    defer reactor.close_sockets(sockets)
-    let date = http.DateCache.new()
-    let now = date.now()
-    provide { Assets(assets, options, stop) } {
-        while !reactor.is_drained() {
-            reactor.wait_until(now.ms, .Some(STOP_POLL_MS))?
-            now = date.now()
-            reactor.dispatch_handler_service_sockets(sockets, now)?
-            if stop.load(.Acquire) && !reactor.is_draining() {
-                reactor.begin_drain_sockets(sockets, now.ms, DRAIN_MS)
-            }
-        }
-    }
+    connections.run(assets, options, listener, stop)?
 }
 
-pub layer Assets(assets: view client.Client, options: Options, stop: view std.sync.Atomic<bool>): http.ConnHandler
-    needs { std.sys.Fs, std.sys.Stdio } {
-    fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+/// What a worker answers requests from.
+@derive(Copy)
+pub struct Site {
+    pub assets: view client.Client
+    pub options: Options
+    pub stop: view std.sync.Atomic<bool>
+}
 
-    fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
-        let path = http.path_bytes(rx, req.head)
-        let reply = Reply { date, close, cors: options.cors, head_only: req.head.method is .Head }
-        if options.cors && req.head.method is .Options {
-            let methods = if options.search { "GET,HEAD,POST" } else { "GET,HEAD" }
-            reply.write(mut tx, 200, "Access-Control-Allow-Methods: $methods\r\nAccess-Control-Allow-Headers: x-application\r\n", b"")
-        } else if options.search && req.head.method is .Post && path.eq(b"/") {
-            let from = req.body.off.to_u64()
-            answer_search(assets, stop, rx[from..from + req.body.len.to_u64()], reply, mut tx)
-        } else {
-            let conditions = Conditions {
-                accept_deflate: accepts_deflate(http.request_header(req, rx, "Accept-Encoding") ?? ""),
-                if_none_match: http.request_header(req, rx, "If-None-Match"),
-            }
-            answer_asset(assets, percent_decode(trim_slashes(path)), conditions, reply, mut tx)
-        }
+/// Writes the answer to a request into `tx`: its head, and the first piece of a file. The caller
+/// sends the rest.
+pub fn Site.answer(
+    site: Site, head: http.RequestHead, rx: [u8], body: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes,
+) -> Option<client.Download> needs { std.sys.Fs, std.sys.Stdio } {
+    let options = site.options
+    let path = http.path_bytes(rx, head)
+    let reply = Reply { date, close, cors: options.cors, head_only: head.method is .Head }
+    if options.cors && head.method is .Options {
+        let methods = if options.search { "GET,HEAD,POST" } else { "GET,HEAD" }
+        reply.write(mut tx, 200, "Access-Control-Allow-Methods: $methods\r\nAccess-Control-Allow-Headers: x-application\r\n", b"")
+        return .None
     }
+    if options.search && head.method is .Post && path.eq(b"/") {
+        answer_search(site.assets, site.stop, body, reply, mut tx)
+        return .None
+    }
+    let conditions = Conditions {
+        accept_deflate: accepts_deflate(header_text(rx, head, "Accept-Encoding") ?? ""),
+        if_none_match: header_text(rx, head, "If-None-Match"),
+    }
+    answer_asset(site.assets, percent_decode(trim_slashes(path)), conditions, reply, mut tx)
+}
+
+priv fn header_text(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let span = http.header(rx, head, name) catch { std.NotFound {} => return .None }
+    let from = span.off.to_u64()
+    (try http.text(rx, from, from + span.len.to_u64())).ok()
 }
 
 /// The parts of an answer that come from its request and the server's options.
@@ -111,14 +99,17 @@ priv struct Reply {
 
 /// Writes an answer. `headers` are whole lines, each ending in CRLF.
 priv fn Reply.write(reply: Reply, mut tx: std.bytes.Bytes, status: u16, headers: str, body: [u8]) {
-    tx.reserve(512 + (if reply.head_only { 0 } else { body.len() }))
+    reply.write_head(mut tx, status, headers, body.len())
+    if !reply.head_only { tx.push_bytes(body) }
+}
+
+priv fn Reply.write_head(reply: Reply, mut tx: std.bytes.Bytes, status: u16, headers: str, len: u64) {
     let r = http.begin_response(mut tx, status, reply.date)
     http.push_header_lines(mut tx, r, headers)
     if reply.cors { tx.push_str("Access-Control-Allow-Origin: *\r\n") }
     if reply.close { tx.push_str("Connection: close\r\n") }
-    if status != 304 { tx.push_str("Content-Length: ${body.len()}\r\n") }
+    if status != 304 { tx.push_str("Content-Length: $len\r\n") }
     http.finish_headers(mut tx, move r)
-    if !reply.head_only { tx.push_bytes(body) }
 }
 
 priv struct Conditions {
@@ -128,30 +119,37 @@ priv struct Conditions {
 
 priv fn answer_asset(
     assets: client.Client, path: Vec<u8>, conditions: Conditions, reply: Reply, mut tx: std.bytes.Bytes,
-) needs { std.sys.Fs, std.sys.Stdio } {
-    let .Some(located) = assets.locate(path) else { return reply.write(mut tx, 404, "", b"") }
-    let deflated: Option<[u8]> = if conditions.accept_deflate { assets.deflated(located) } else { .None }
+) -> Option<client.Download> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(located) = assets.locate(path) else {
+        reply.write(mut tx, 404, "", b"")
+        return .None
+    }
+    let is_deflated = conditions.accept_deflate && assets.deflated(located) is .Some(_)
 
     let headers = "Content-Type: ${content_type(path)}\r\nCache-Control: $CACHE_POLICY\r\nVary: Accept-Encoding\r\n"
-    if deflated is .Some(_) { headers.push("Content-Encoding: deflate\r\n") }
-    let etag: Option<str> = match assets.etag(located) {
-        .Some(core) if deflated is .Some(_) => .Some("\"$core-deflate\""),
-        .Some(core) => .Some("\"$core\""),
-        .None => .None,
-    }
+    if is_deflated { headers.push("Content-Encoding: deflate\r\n") }
+    let suffix = if is_deflated { "-deflate" } else { "" }
+    let etag: Option<str> = assets.etag(located).map { move core => "\"$core$suffix\"" }
     if etag is .Some(tag) { headers.push("ETag: $tag\r\n") }
 
     if conditions.if_none_match is .Some(candidate) && (candidate == "*" || (etag ?? "") == candidate) {
-        return reply.write(mut tx, 304, headers, b"")
+        reply.write(mut tx, 304, headers, b"")
+        return .None
     }
-    if deflated is .Some(bytes) { return reply.write(mut tx, 200, headers, bytes) }
-    try {
-        let content = assets.read(located)?
-        reply.write(mut tx, 200, headers, content)
+    let start = tx.len()
+    let why = try {
+        let download = assets.download(located, is_deflated)?
+        reply.write_head(mut tx, 200, headers, download.len)
+        if reply.head_only { return .None }
+        assets.next_piece(mut download, mut tx)?
+        return if download.is_done() { .None } else { .Some(download) }
     } catch {
-        grf.Invalid { message } => answer_error(message, reply, mut tx),
-        std.sys.IoError { path: file, kind } => answer_error("$file: $kind", reply, mut tx),
+        grf.Invalid { message } => message,
+        std.sys.IoError { path: file, kind } => "$file: $kind",
     }
+    tx.truncate(start)
+    answer_error(why, reply, mut tx)
+    .None
 }
 
 priv fn answer_error(why: str, reply: Reply, mut tx: std.bytes.Bytes) needs { std.sys.Stdio } {
