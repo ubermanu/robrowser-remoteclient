@@ -116,7 +116,7 @@ priv fn Worker.pause_accepting(mut worker: Worker) needs { std.sys.Poll } {
     if (try std.sys.Poll.deregister(mut worker.poller, worker.sockets.listener)) is .Ok(_) { worker.is_accepting = false }
 }
 
-priv fn Worker.accept(mut worker: Worker, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Worker.accept(mut worker: Worker, now_ms: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
     for _ in 0..ACCEPTS_PER_TURN {
         if worker.open() >= MAX_CONNECTIONS { return worker.pause_accepting() }
         let fd = try { accept_raw(worker.sockets.listener)? } catch {
@@ -143,30 +143,34 @@ priv fn accept_raw(listener: i32) -> i32 needs { std.sys.Net } fails { std.sys.I
     std.os.into_raw(std.sys.Net.accept_nonblocking(shared)?)
 }
 
-priv fn Worker.close(mut worker: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Worker.close(mut worker: Worker, slot: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
     let fd = worker.slots[slot].fd
-    let _ = try std.sys.Poll.deregister(mut worker.poller, fd)
+    std.sys.Poll.deregister(mut worker.poller, fd) catch { std.sys.IoError { kind, .. } =>
+        std.sys.Stdio.eprintln("can't stop polling a connection: $kind")
+    }
     worker.sockets.close(fd)
     worker.slots[slot] = Connection { fd: -1, phase: .Closed, until_ms: std.u64.MAX }
     worker.free.push(slot)
 }
 
-priv fn Worker.close_all(mut worker: Worker) needs { std.sys.Net, std.sys.Poll } {
+priv fn Worker.close_all(mut worker: Worker) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
     for slot in 0..worker.slots.len() {
         if !(worker.slots[slot].phase is .Closed) { worker.close(slot) }
     }
-    let _ = try std.sys.Poll.close(mut worker.poller)
+    std.sys.Poll.close(mut worker.poller) catch { std.sys.IoError { kind, .. } =>
+        std.sys.Stdio.eprintln("can't close the poller: $kind")
+    }
 }
 
 /// Closes the connections waiting for a request. The others close after their answer.
-priv fn Worker.begin_drain(mut worker: Worker, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Worker.begin_drain(mut worker: Worker, now_ms: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
     worker.drain_until_ms = .Some(now_ms + DRAIN_MS)
     for slot in 0..worker.slots.len() {
         if worker.slots[slot].phase is .Reading && worker.slots[slot].rx.is_empty() { worker.close(slot) }
     }
 }
 
-priv fn Worker.expire(mut worker: Worker, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Worker.expire(mut worker: Worker, now_ms: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
     let is_over = now_ms >= (worker.drain_until_ms ?? std.u64.MAX)
     for slot in 0..worker.slots.len() {
         if worker.slots[slot].phase is .Closed { continue }

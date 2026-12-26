@@ -84,12 +84,12 @@ pub fn Archives.open(root: std.path.OsPath) -> Archives
     Archives { files }
 }
 
-pub fn Archives.close(move archives: Archives) {
+pub fn Archives.close(move archives: Archives) needs { std.sys.Stdio } {
     let Archives { files } = move archives
     close_files(move files)
 }
 
-priv fn close_files(move files: Vec<grf.File>) {
+priv fn close_files(move files: Vec<grf.File>) needs { std.sys.Stdio } {
     files.drain_with { move file => grf.File.close(move file) }
 }
 

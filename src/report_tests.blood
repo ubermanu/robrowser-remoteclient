@@ -1,0 +1,22 @@
+namespace report
+
+/// Refuses standard output, and passes the rest on.
+layer RefusedStdout: std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in(mut into)? }
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in_max(mut into, max_bytes)?
+    }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .WouldBlock, path: "<stdout>" }
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(bytes)? }
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(s) }
+    fn is_tty(fd: i32) -> bool { std.sys.Stdio.is_tty(fd) }
+}
+
+test "a line that standard output refuses is reported on standard error" {
+    provide { std.sys.Stdio.Capture } {
+        provide { RefusedStdout } { say("listening") }
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("can't write to standard output: ")
+    }
+}
