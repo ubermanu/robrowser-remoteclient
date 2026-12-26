@@ -24,6 +24,8 @@ priv struct Args {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args: Args = try { cli.parse_self()? } catch { usage => return cli.report(usage) }
+        // So a closed output pipe fails the write, which is reported, and doesn't stop the server.
+        std.sys.Process.ignore_sigpipe()
         try {
             run(args)?
             0
