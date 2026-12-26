@@ -63,9 +63,9 @@ pub fn File.open(path: std.path.OsPath) -> File needs { std.sys.Fs } fails { std
     File { path: path.display_safe(), mtime: mtime_secs(stat), map: std.sys.Fs.mmap_ro_os(path)? }
 }
 
-pub fn File.close(move file: File) {
-    let File { map, .. } = move file
-    let _ = try std.ReadMap.close(move map)
+pub fn File.close(move file: File) needs { std.sys.Stdio } {
+    let File { path, map, .. } = move file
+    std.ReadMap.close(move map) catch { e => std.sys.Stdio.eprintln("can't unmap $path: $e") }
 }
 
 /// The whole seconds of a file's mtime, or 0 before 1970.

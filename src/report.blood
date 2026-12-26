@@ -1,8 +1,11 @@
 namespace report
 
-/// Writes `line` to standard output. A closed pipe must not stop the server, so a failure is dropped.
+/// Writes `line` to standard output. A failure, like a full disk, must not stop the server, so it
+/// only goes to standard error.
 pub fn say(line: str) needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_out("$line\n")
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { kind, .. } =>
+        std.sys.Stdio.eprintln("can't write to standard output: $kind")
+    }
 }
 
 /// The time since `start`, a `std.perf.now_ns` reading, with one decimal: `"12.3"`.
