@@ -10,6 +10,17 @@ priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError
     std.sys.Fs.write(full, std.bytes.of_str(text))?
 }
 
+priv fn content(assets: Client, located: Located, accept_deflate: bool) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, grf.Invalid } {
+    let download = assets.download(located, accept_deflate)?
+    let out = std.bytes.Bytes.new()
+    loop {
+        assets.next_piece(mut download, mut out)?
+        if download.is_done() { break }
+    }
+    out.into_vec()
+}
+
 test "lists the archives of the data section by priority" {
     let listed = parse_ini("; comment\n[Other]\n0=no.grf\n[DATA]\n2=c.grf\n 0 = a.grf \n;1=no.grf\nx=no.grf\n1=b.grf\n")
     assert listed == [
@@ -30,7 +41,7 @@ test "serves loose files in any case, with a missing DATA.INI" {
         assert assets.compress_files({ => false })
 
         let .Some(big) = assets.locate(b"DATA\\sub\\foo.txt") else { assert false }
-        assert assets.read(big)?.len() == 1000
+        assert content(assets, big, false)?.len() == 1000
         let .Some(copy) = assets.deflated(big) else { assert false }
         assert std.compress.deflate.inflate_zlib(copy, std.compress.deflate.Options {})?.len() == 1000
 
@@ -105,5 +116,25 @@ test "a search stops at its deadline and at shutdown" {
         assert found == [b"foo"]
         assert (try assets.search(filter, 0, running)) is .Err(.TimedOut)
         assert (try assets.search(filter, std.u64.MAX, stopping)) is .Err(.Interrupted)
+    }
+}
+
+test "downloads come in pieces and stop when the file changes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let text = "0123456789".repeat(60_000)
+        write("data/big.bin", text)?
+        let archives = Archives.open(root())?
+        defer Archives.close(move archives)
+        let assets = Client.open(root(), archives)?
+        let .Some(located) = assets.locate(b"data/big.bin") else { assert false }
+        assert content(assets, located, false)? == std.bytes.of_str(text)
+
+        let download = assets.download(located, false)?
+        let out = std.bytes.Bytes.new()
+        assets.next_piece(mut download, mut out)?
+        assert out.len() == PIECE
+        assert !download.is_done()
+        write("data/big.bin", "short")?
+        assert (try assets.next_piece(mut download, mut out)) is .Err(_)
     }
 }

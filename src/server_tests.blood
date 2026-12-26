@@ -37,14 +37,11 @@ priv fn answer(head: str, body: str = "") -> str
     let assets = client.Client.open(root, archives)?
     let options = Options { bind: std.sys.SocketAddr.localhost(0), cors: true, search: true }
 
-    let rx = std.bytes.of_str("$head\r\nHost: x\r\n\r\n$body")
-    let head_end = rx.len() - body.len()
-    let req = http.WireRequest {
-        head: http.parse_head(rx, head_end)?,
-        body: std.bytes.Span { off: head_end.to_u32(), len: body.len().to_u32() },
-    }
+    let rx = std.bytes.of_str("$head\r\nHost: x\r\n\r\n")
     let tx = std.bytes.Bytes.new()
-    provide { Assets(assets, options, std.sync.Atomic.new(false)) } { http.ConnHandler.handle(req, rx, b"", false, mut tx) }
+    let site = Site { assets, options, stop: std.sync.Atomic.new(false) }
+    let rest = site.answer(http.parse_head(rx, rx.len())?, rx, std.bytes.of_str(body), b"", false, mut tx)
+    assert rest is .None
     tx.to_str()?
 }
 

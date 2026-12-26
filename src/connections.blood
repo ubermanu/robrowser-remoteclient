@@ -1,0 +1,330 @@
+/// The HTTP/1.1 connections of one worker: non-blocking sockets, each answering one request at a
+/// time. Files go out a piece at a time, so a slow peer costs one piece of memory, not the file.
+namespace connections
+
+/// Larger than the parser's defaults, for the cookies of other sites on `localhost`.
+const LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 128, max_body: 2 * 1024 * 1024 }
+
+const MAX_CONNECTIONS: u64 = 1_000
+
+/// How long a peer may take to send a request, or stay idle before one.
+const READ_MS: u64 = 60_000
+
+/// How long a peer may go without taking any byte of an answer.
+const STALL_MS: u64 = 60_000
+
+/// How long a closing connection waits for the peer to read the last answer.
+const LINGER_MS: u64 = 2_000
+
+/// How long answers in flight get to finish at shutdown.
+const DRAIN_MS: u64 = 10_000
+
+/// How often deadlines and `stop` are looked at.
+const TICK_MS: u64 = 250
+
+const ACCEPTS_PER_TURN: u64 = 64
+
+/// How many writes one connection gets before the others have their turn.
+const WRITES_PER_TURN: u64 = 4
+
+const LISTENER: std.sys.Token = std.sys.Token { raw: std.u64.MAX }
+
+@derive(Copy)
+priv enum Phase {
+    Reading
+    Writing { close: bool }
+    /// Our side is shut. What the peer still sends is dropped.
+    Lingering
+    Closed
+}
+
+priv struct Connection {
+    fd: i32
+    phase: Phase = .Reading
+    until_ms: u64
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    scan: u64 = 0
+    is_continued: bool = false
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    rest: Option<client.Download> = .None
+    /// What the poller watches: writes if set, else reads.
+    awaits_write: bool = false
+}
+
+priv struct Worker {
+    poller: std.sys.Poller
+    sockets: http.SocketTransport
+    slots: Vec<Connection> = []
+    free: Vec<u64> = []
+    is_accepting: bool = false
+    /// When a shutdown cuts the remaining connections.
+    drain_until_ms: Option<u64> = .None
+}
+
+/// Serves connections off the shared non-blocking `listener` until `stop`, then lets the answers in
+/// flight finish.
+pub fn run(assets: client.Client, options: server.Options, listener: i32, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let worker = Worker { poller: std.sys.Poll.open()?, sockets: http.SocketTransport { listener } }
+    defer worker.close_all()
+    let site = server.Site { assets, options, stop }
+    let dates = http.DateCache.new()
+    let ready: Vec<std.sys.PollEvent> = []
+    let next_tick_ms: u64 = 0
+    loop {
+        let now = dates.now()
+        if now.ms >= next_tick_ms {
+            next_tick_ms = now.ms + TICK_MS
+            if stop.load(.Acquire) && worker.drain_until_ms is .None { worker.begin_drain(now.ms) }
+            worker.expire(now.ms)
+            worker.sync_listener()?
+            if worker.drain_until_ms is .Some(_) && worker.open() == 0 { return }
+        }
+        let _ = std.sys.Poll.wait(mut worker.poller, mut ready, .Some((next_tick_ms - now.ms) * 1_000_000))?
+        now = dates.now()
+        let has_pending = false
+        for event in ready {
+            if event.token == LISTENER {
+                has_pending = true
+                continue
+            }
+            let slot = event.token.raw
+            if worker.slots[slot].phase is .Closed { continue }
+            worker.step(slot, site, now)
+        }
+        // Last, so that no event of this turn reaches a connection that reuses its slot.
+        if has_pending && worker.is_accepting { worker.accept(now.ms) }
+    }
+}
+
+priv fn Worker.open(worker: Worker) -> u64 { worker.slots.len() - worker.free.len() }
+
+/// Listens only while there is room for a connection.
+priv fn Worker.sync_listener(mut worker: Worker) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let wants = worker.drain_until_ms is .None && worker.open() < MAX_CONNECTIONS
+    if wants && !worker.is_accepting {
+        std.sys.Poll.register(mut worker.poller, worker.sockets.listener, LISTENER, std.sys.Interest.of(.Readable))?
+    } else if !wants && worker.is_accepting {
+        std.sys.Poll.deregister(mut worker.poller, worker.sockets.listener)?
+    }
+    worker.is_accepting = wants
+}
+
+/// Stops listening until the next tick.
+priv fn Worker.pause_accepting(mut worker: Worker) needs { std.sys.Poll } {
+    if (try std.sys.Poll.deregister(mut worker.poller, worker.sockets.listener)) is .Ok(_) { worker.is_accepting = false }
+}
+
+priv fn Worker.accept(mut worker: Worker, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..ACCEPTS_PER_TURN {
+        if worker.open() >= MAX_CONNECTIONS { return worker.pause_accepting() }
+        let fd = try { accept_raw(worker.sockets.listener)? } catch {
+            std.sys.IoError { kind, .. } => {
+                // Out of descriptors, most likely: retrying at once would spin.
+                if !(kind is .WouldBlock) { worker.pause_accepting() }
+                return
+            },
+        }
+        let slot = worker.free.pop() ?? worker.slots.len()
+        let token = std.sys.Token { raw: slot }
+        let connection = Connection { fd, until_ms: now_ms + READ_MS }
+        if slot == worker.slots.len() { worker.slots.push(connection) } else { worker.slots[slot] = connection }
+        if (try std.sys.Poll.register(mut worker.poller, fd, token, std.sys.Interest.of(.Readable))) is .Err(_) {
+            worker.close(slot)
+        }
+    }
+}
+
+/// The next connection's descriptor, which the caller owns. `listener` stays open.
+priv fn accept_raw(listener: i32) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let shared = std.os.from_raw(listener)
+    defer { let _ = std.os.into_raw(move shared) }
+    std.os.into_raw(std.sys.Net.accept_nonblocking(shared)?)
+}
+
+priv fn Worker.close(mut worker: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd = worker.slots[slot].fd
+    let _ = try std.sys.Poll.deregister(mut worker.poller, fd)
+    worker.sockets.close(fd)
+    worker.slots[slot] = Connection { fd: -1, phase: .Closed, until_ms: std.u64.MAX }
+    worker.free.push(slot)
+}
+
+priv fn Worker.close_all(mut worker: Worker) needs { std.sys.Net, std.sys.Poll } {
+    for slot in 0..worker.slots.len() {
+        if !(worker.slots[slot].phase is .Closed) { worker.close(slot) }
+    }
+    let _ = try std.sys.Poll.close(mut worker.poller)
+}
+
+/// Closes the connections waiting for a request. The others close after their answer.
+priv fn Worker.begin_drain(mut worker: Worker, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    worker.drain_until_ms = .Some(now_ms + DRAIN_MS)
+    for slot in 0..worker.slots.len() {
+        if worker.slots[slot].phase is .Reading && worker.slots[slot].rx.is_empty() { worker.close(slot) }
+    }
+}
+
+priv fn Worker.expire(mut worker: Worker, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    let is_over = now_ms >= (worker.drain_until_ms ?? std.u64.MAX)
+    for slot in 0..worker.slots.len() {
+        if worker.slots[slot].phase is .Closed { continue }
+        if is_over || now_ms >= worker.slots[slot].until_ms { worker.close(slot) }
+    }
+}
+
+/// Moves a ready connection as far as its socket allows.
+priv fn Worker.step(mut worker: Worker, slot: u64, site: server.Site, now: http.Now)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    let sockets = worker.sockets
+    worker.slots[slot].receive(sockets)
+    let next = worker.slots[slot].advance(sockets, site, now, worker.drain_until_ms is .Some(_))
+    let awaits_write = match next {
+        .Read => false,
+        .Write => true,
+        .Close => return worker.close(slot),
+    }
+    if awaits_write == worker.slots[slot].awaits_write { return }
+    worker.slots[slot].awaits_write = awaits_write
+    let fd = worker.slots[slot].fd
+    let interest = std.sys.Interest.of(if awaits_write { .Writable } else { .Readable })
+    if (try std.sys.Poll.modify(mut worker.poller, fd, std.sys.Token { raw: slot }, interest)) is .Err(_) {
+        worker.close(slot)
+    }
+}
+
+/// What a connection waits for next.
+@derive(Copy)
+priv enum Next { Read, Write, Close }
+
+priv fn Connection.receive(mut c: Connection, sockets: http.SocketTransport) needs { std.sys.Net } {
+    if c.awaits_write { return }
+    match sockets.read(c.fd, mut c.rx) {
+        .Moved { .. } | .Blocked => {},
+        .Ended | .Failed => c.phase = .Closed,
+    }
+    if c.phase is .Lingering { c.rx.clear() }
+}
+
+priv fn Connection.advance(
+    mut c: Connection, sockets: http.SocketTransport, site: server.Site, now: http.Now, is_draining: bool,
+) -> Next needs { std.sys.Fs, std.sys.Stdio, std.sys.Net } {
+    for _ in 0..WRITES_PER_TURN {
+        if c.phase is .Reading { c.answer(site, now, is_draining) }
+        let .Writing { close } = c.phase else {
+            return if c.phase is .Closed { .Close } else { .Read }
+        }
+        match sockets.write(c.fd, c.tx, c.sent) {
+            .Moved { n } => c.sent += n,
+            .Blocked => return .Write,
+            .Ended | .Failed => return .Close,
+        }
+        c.until_ms = now.ms + STALL_MS
+        if c.sent < c.tx.len() { continue }
+        c.tx = std.bytes.Bytes.new()
+        c.sent = 0
+        if c.rest is .Some(_) {
+            if !c.load_rest(site) { return .Close }
+        } else if close || (is_draining && c.rx.is_empty()) {
+            sockets.shutdown_write(c.fd)
+            c.phase = .Lingering
+            c.rx = std.bytes.Bytes.new()
+            c.until_ms = now.ms + LINGER_MS
+            return .Read
+        } else {
+            c.phase = .Reading
+            c.until_ms = now.ms + READ_MS
+        }
+    }
+    // The socket is still ready to write, so this comes back once the others had their turn.
+    .Write
+}
+
+/// Puts the next piece of the file in `tx`. The head is already out, so a failure can only cut the
+/// connection, which tells the peer that the file is incomplete.
+priv fn Connection.load_rest(mut c: Connection, site: server.Site) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(download) = std.mem.take(mut c.rest) else { return true }
+    try {
+        site.assets.next_piece(mut download, mut c.tx)?
+    } catch { std.sys.IoError { path, kind } => {
+        std.sys.Stdio.eprintln("$path: $kind")
+        return false
+    } }
+    if !download.is_done() { c.rest = .Some(download) }
+    true
+}
+
+/// Answers the request at the start of `rx`, if it's all there.
+priv fn Connection.answer(mut c: Connection, site: server.Site, now: http.Now, is_draining: bool)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    match http.next_head(c.rx, mut c.scan, LIMITS) {
+        .More => {},
+        .Refused { status, .. } => c.refuse(status, now),
+        .Whole { head, end } => {
+            if head.method is .Connect { return c.refuse(501, now) }
+            let body = std.bytes.Bytes.new()
+            let consumed = match read_body(c.rx, head, end, mut body) {
+                .Whole { end: body_end } => body_end,
+                .Refused { status } => return c.refuse(status, now),
+                .More => {
+                    if head.expect_continue && !c.is_continued {
+                        c.is_continued = true
+                        c.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+                        c.phase = .Writing { close: false }
+                    }
+                    return
+                },
+            }
+            let close = is_draining || !head.keep_alive
+            c.rest = site.answer(head, c.rx, body, now.date, close, mut c.tx)
+            c.phase = .Writing { close }
+            c.until_ms = now.ms + STALL_MS
+            c.rx = std.bytes.Bytes.from_vec(c.rx.view_range(consumed, c.rx.len()).to_vec())
+            c.scan = 0
+            c.is_continued = false
+        },
+    }
+}
+
+/// Answers `status` to a request that can't be served, after which the connection can't go on.
+priv fn Connection.refuse(mut c: Connection, status: u16, now: http.Now) {
+    let r = http.begin_response(mut c.tx, status, now.date)
+    http.push_header_lines(mut c.tx, r, "Content-Length: 0\r\nConnection: close\r\n")
+    http.finish_headers(mut c.tx, move r)
+    c.phase = .Writing { close: true }
+    c.until_ms = now.ms + STALL_MS
+}
+
+@derive(Copy)
+priv enum BodyStep {
+    /// The body is in, and the request ends at `end`.
+    Whole { end: u64 }
+    More
+    Refused { status: u16 }
+}
+
+/// Appends the body of the request in `rx`, whose head ends at `at`, to `body`.
+priv fn read_body(rx: [u8], head: http.RequestHead, at: u64, mut body: std.bytes.Bytes) -> BodyStep {
+    if !head.chunked {
+        if head.content_length > LIMITS.max_body { return .Refused { status: 413 } }
+        let end = at + head.content_length
+        if rx.len() < end { return .More }
+        body.push_bytes(rx[at..end])
+        return .Whole { end }
+    }
+    // Decoded from the start on every read: chunked bodies are rare here, and small.
+    let decoded = std.bytes.Bytes.new()
+    let decoder = http.ChunkedDecoder.new()
+    try {
+        let used = decoder.feed_bounded(rx[at..], mut decoded, LIMITS.max_body)?
+        if !decoder.is_done() {
+            return if rx.len() - at > 2 * LIMITS.max_body { .Refused { status: 413 } } else { .More }
+        }
+        body.push_bytes(decoded)
+        .Whole { end: at + used }
+    } catch {
+        http.BadReply { .. } => .Refused { status: 400 },
+        http.BodyTooLarge { .. } => .Refused { status: 413 },
+    }
+}

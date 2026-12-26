@@ -207,15 +207,72 @@ pub fn Client.locate(client: Client, path: [u8]) -> Option<Located> needs { std.
 
 priv fn stamp_of(path: std.path.OsPath) -> Option<Stamp> needs { std.sys.Fs } {
     let .Ok(stat) = try std.sys.Fs.stat_follow_os(path) else { return .None }
-    .Some(Stamp { mtime: grf.mtime_secs(stat), len: stat.len })
+    .Some(stamp_from(stat))
 }
 
-pub fn Client.read(client: Client, located: Located) -> Vec<u8>
+priv fn stamp_from(stat: std.sys.Stat) -> Stamp { Stamp { mtime: grf.mtime_secs(stat), len: stat.len } }
+
+/// How much of a file is in memory at once for each peer that downloads it.
+const PIECE: u64 = 256 * 1024
+
+/// A file on its way to one peer, a piece at a time.
+pub struct Download {
+    pub len: u64
+    pub is_deflated: bool
+    priv located: Located
+    /// The content of an archive entry that had to be inflated.
+    priv inflated: Vec<u8> = []
+    priv at: u64 = 0
+}
+
+pub fn Download.is_done(download: Download) -> bool { download.at == download.len }
+
+/// Starts a download, as the zlib stream if `accept_deflate` and there is one.
+pub fn Client.download(client: Client, located: Located, accept_deflate: bool) -> Download
     needs { std.sys.Fs } fails { std.sys.IoError, grf.Invalid } {
-    match located {
-        .Disk { file, .. } => std.sys.Fs.read_os(client.loose[file].path)?,
-        .Archive { archive, entry } => client.archives[archive].read(entry)?,
+    if accept_deflate && client.deflated(located) is .Some(bytes) {
+        return Download { len: bytes.len(), is_deflated: true, located }
     }
+    match located {
+        .Archive { archive, entry } => {
+            let inflated = client.archives[archive].read(entry)?
+            Download { len: inflated.len(), is_deflated: false, located, inflated }
+        },
+        .Disk { file, stamp } => {
+            let known = stamp ?? stamp_from(std.sys.Fs.stat_follow_os(client.loose[file].path)?)
+            Download { len: known.len, is_deflated: false, located: .Disk { file, stamp: .Some(known) } }
+        },
+    }
+}
+
+/// Appends the next piece of `download` to `out`. Fails if the file changed since the start.
+pub fn Client.next_piece(client: Client, mut download: Download, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let end = std.num.min(download.at + PIECE, download.len)
+    if download.is_deflated {
+        let .Some(bytes) = client.deflated(download.located) else { return }
+        out.push_bytes(bytes[download.at..end])
+    } else if download.located is .Disk { file, stamp } {
+        read_range(client.loose[file].path, stamp, download.at, end, mut out)?
+    } else {
+        out.push_bytes(download.inflated.view_of()[download.at..end])
+    }
+    download.at = end
+}
+
+/// Reads `path` from `at` to `end`, as long as it still has `stamp`.
+priv fn read_range(path: std.path.OsPath, stamp: Option<Stamp>, at: u64, end: u64, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_os(path, .Read)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let from = at
+    let is_same = stamp == .Some(stamp_from(std.sys.Fs.stat_fd(fd)?))
+    while is_same && from < end {
+        let n = std.sys.Fs.read_at(fd, from, end - from, mut out)?
+        if n == 0 { break }
+        from += n
+    }
+    if from < end || !is_same { fail std.sys.IoError { kind: .UnexpectedEof, path: path.display_safe() } }
 }
 
 /// A deflated copy that's ready to send: the archive's own stream, or the one
@@ -243,6 +300,7 @@ pub fn Client.etag(client: Client, located: Located) -> Option<str> {
 }
 
 /// Why a search gave no answer.
+@derive(Copy)
 pub enum Unanswered {
     /// It took longer than its time limit.
     TimedOut
