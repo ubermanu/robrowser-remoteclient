@@ -33,6 +33,7 @@ curl -X POST http://localhost:8080/ --data-urlencode 'filter=data\\[^\0]+'
 > [!TIP]
 > roBrowser needs this for the GRF, map, RSM and STR viewers.
 > Leave it off otherwise, since a search walks every file table in full.
+> A search that takes over 5 seconds gets a 503.
 
 ## Docker
 

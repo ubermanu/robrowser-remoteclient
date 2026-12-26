@@ -1,8 +1,9 @@
 namespace cp949
 
 const LEAD_MIN: u8 = 0x81
-const LEAD_MAX: u8 = 0xfe
+const LEAD_MAX: u8 = 0xfd
 const TRAIL_MIN: u8 = 0x41
+const TRAIL_MAX: u8 = 0xfe
 const TRAILS_PER_LEAD: u64 = 190
 
 /// The UTF-8 spelling of a CP949 `name`, or `None` when it isn't valid CP949.
@@ -34,7 +35,7 @@ pub fn mojibake(name: [u8]) -> Vec<u8> {
 }
 
 priv fn code_point(lead: u8, trail: u8) -> Option<u32> {
-    if lead < LEAD_MIN || lead > LEAD_MAX || trail < TRAIL_MIN || trail > LEAD_MAX { return .None }
+    if lead < LEAD_MIN || lead > LEAD_MAX || trail < TRAIL_MIN || trail > TRAIL_MAX { return .None }
     let pointer = (lead - LEAD_MIN).to_u64() * TRAILS_PER_LEAD + (trail - TRAIL_MIN).to_u64()
     let code = CODE_POINTS[pointer]
     if code == 0 { .None } else { .Some(code.to_u32()) }
